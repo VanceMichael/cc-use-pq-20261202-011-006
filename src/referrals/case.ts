@@ -22,6 +22,8 @@ export interface Offer {
     eligibility: Eligibility;
     scope: ScopeLine[];
     quote: number;
+    /** 机构随报价提出的可抵扣启动款（分）；企业仍需在付款约定中明确确认 */
+    startupAmount?: number;
     offeredAt: Instant;
     expiresAt: Instant;
     status: 'held' | 'accepted' | 'withdrawn' | 'expired';

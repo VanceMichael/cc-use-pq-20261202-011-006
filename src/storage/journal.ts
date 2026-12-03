@@ -10,6 +10,7 @@ import type { Calendar } from '../appointments/calendar.js';
 import type { Case } from '../referrals/case.js';
 import type { Ledger } from '../delivery/funding.js';
 import type { Work } from '../delivery/work.js';
+import type { PaymentPlan } from '../delivery/payment-plan.js';
 
 export interface Audit {
     revision: number;
@@ -26,6 +27,7 @@ export interface State {
     ledger: Ledger;
     work: Record<string, Work>;
     receipts: Record<string, string>;
+    plans: Record<string, PaymentPlan>;
 }
 
 interface Envelope {
@@ -74,6 +76,7 @@ function emptyState(): State {
         ledger: { programs: {}, encumbrances: {}, entries: [] },
         work: {},
         receipts: {},
+        plans: {},
     };
 }
 

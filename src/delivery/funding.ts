@@ -24,7 +24,7 @@ export interface Encumbrance {
     closedAt?: Instant;
 }
 
-export type EntryKind = 'reserve' | 'release' | 'spend';
+export type EntryKind = 'reserve' | 'release' | 'spend' | 'recovery';
 export interface Entry {
     key: string;
     programId: string;
@@ -107,12 +107,12 @@ export function archiveProgram(ledger: Ledger, id: string, now: Instant): Progra
     return program;
 }
 
-function post(ledger: Ledger, record: Encumbrance, kind: EntryKind, amount: number, now: Instant, reason: string) {
+function post(ledger: Ledger, record: Encumbrance, kind: EntryKind, amount: number, now: Instant, reason: string, keyPart?: string) {
     if (!amount) {
         return;
     }
     ledger.entries.push({
-        key: keyFor(record.id, kind),
+        key: keyPart ? keyFor(record.id, kind, keyPart) : keyFor(record.id, kind),
         programId: record.programId,
         enterpriseId: record.enterpriseId,
         link: record.id,
@@ -195,6 +195,62 @@ export function settle(ledger: Ledger, id: string, amount: number, now: Instant,
     post(ledger, record, 'release', record.committed - amount, now, '结算后释放未使用额度');
     record.paid = amount;
     record.committed = 0;
+    record.closedAt = now;
+    record.outcome = 'settled';
+    return record;
+}
+
+/**
+ * 分期付款约定下的一笔部分付款（启动款或进度款）。
+ * 不结清整笔承诺：已付金额累计到 paid，剩余承诺继续保留在 committed。
+ * 每笔付款以回单编号作为流水键的一部分，保证多笔回单各自可对账。
+ */
+export function payPartial(
+    ledger: Ledger,
+    id: string,
+    amount: number,
+    now: Instant,
+    receipt: string,
+    label: string,
+): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved' || amount <= 0 || amount > record.committed) {
+        conflict('fund_not_settleable', '该笔款项超出当前未结清的承诺额度');
+    }
+    post(ledger, record, 'spend', amount, now, `${label}付款回单 ${receipt}`, receipt);
+    record.paid += amount;
+    record.committed -= amount;
+    return record;
+}
+
+/** 登记机构退回的超付启动款；paid 按净额回减，资金重新可用。 */
+export function postRecovery(
+    ledger: Ledger,
+    id: string,
+    amount: number,
+    now: Instant,
+    recoveryId: string,
+    reason: string,
+): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved' || amount <= 0 || amount > record.paid) {
+        conflict('fund_recovery_invalid', '收回金额不能超过已付款金额');
+    }
+    post(ledger, record, 'recovery', amount, now, reason, recoveryId);
+    record.paid -= amount;
+    return record;
+}
+
+/** 约定结清时释放剩余承诺（提前结束或谈判少付后的未用额度）。 */
+export function releaseRemaining(ledger: Ledger, id: string, now: Instant, reason: string): Encumbrance {
+    const record = reservedById(ledger, id);
+    if (record.outcome !== 'reserved') {
+        conflict('fund_already_closed', '资金承诺已经结清或释放');
+    }
+    if (record.committed > 0) {
+        post(ledger, record, 'release', record.committed, now, reason);
+        record.committed = 0;
+    }
     record.closedAt = now;
     record.outcome = 'settled';
     return record;

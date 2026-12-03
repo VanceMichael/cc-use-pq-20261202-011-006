@@ -4,6 +4,7 @@ import * as catalog from '../providers/catalog.js';
 import * as funding from '../delivery/funding.js';
 import * as work from '../delivery/work.js';
 import * as referrals from './case.js';
+import * as paymentFlow from './payment-flow.js';
 import type { State } from '../storage/journal.js';
 
 export interface OfferInput {
@@ -11,6 +12,7 @@ export interface OfferInput {
     slotId: string;
     minutesHeld: number;
     scope: work.ScopeLine[];
+    startupAmount?: number;
 }
 
 function holdKey(record: referrals.Case, offer: { id: string }): string {
@@ -43,6 +45,10 @@ export function issue(
         conflict('candidate_ineligible', '该机构的资质或服务时段无法覆盖请求');
     }
     const quote = work.validateScope(input.scope);
+    if (input.startupAmount !== undefined
+        && (!Number.isSafeInteger(input.startupAmount) || input.startupAmount < 0 || input.startupAmount > quote)) {
+        cap('startup_amount', `启动款须为 0 到总报价 ${quote} 分之间的整数`);
+    }
     const slot = calendar.slotById(state.calendar, input.slotId);
     const { programId } = funding.quoteFunding(state.ledger, record.district, yearOf(slot.start), record.enterpriseId, quote);
     const offer: referrals.Offer = {
@@ -52,6 +58,7 @@ export function issue(
         fundingId: programId,
         scope: input.scope,
         quote,
+        ...(input.startupAmount !== undefined ? { startupAmount: input.startupAmount } : {}),
         eligibility: result,
         offeredAt: now,
         expiresAt: addMinutes(now, input.minutesHeld),
@@ -79,6 +86,10 @@ export function accept(state: State, record: referrals.Case, offer: referrals.Of
     funding.reserve(state.ledger, record.id, offer.fundingId, record.enterpriseId, offer.quote, now);
     const slot = calendar.slotById(state.calendar, offer.slotId);
     state.work[record.id] = work.openWork(record.id, slot.start, offer.scope);
+    if (offer.startupAmount !== undefined) {
+        // 报价中带了启动款约定时，先落一份待企业确认的付款约定；企业仍须显式确认才生效。
+        paymentFlow.proposePlan(state, record, offer.startupAmount, now, { role: 'provider', id: offer.providerId });
+    }
     for (const alternative of record.offers.filter(item => item.status === 'held')) {
         release(state, record, alternative, now, '企业已确认另一邀约');
     }
@@ -86,6 +97,7 @@ export function accept(state: State, record: referrals.Case, offer: referrals.Of
         referral: record,
         appointment: calendar.holdById(state.calendar, holdKey(record, offer)),
         work: state.work[record.id],
+        paymentPlan: state.plans[record.id],
     };
 }
 
@@ -147,6 +159,9 @@ export function attend(state: State, record: referrals.Case, now: Instant) {
 }
 
 export function terminate(state: State, record: referrals.Case, reason: string, now: Instant) {
+    const plan = state.plans[record.id];
+    // 只有企业已明确确认的约定才接管资金收尾；仅提出未确认的约定不改变原有释放口径。
+    const planManaged = Boolean(plan && plan.status === 'confirmed');
     switch (record.status) {
         case 'looking':
             for (const offer of record.offers.filter(item => item.status === 'held')) {
@@ -156,11 +171,15 @@ export function terminate(state: State, record: referrals.Case, reason: string, 
         case 'booked':
             calendar.release(state.calendar, holdKey(record, referrals.signedOffer(record)), now, reason);
             work.closeWork(work.workById(state.work, record.id), now, reason);
-            funding.discard(state.ledger, record.id, now, reason);
+            // 分期约定下可能已付启动款，承诺与实付交由约定的收回/结清流程处理，
+            // 不能把剩余承诺整笔释放为可再分配资金。
+            if (!planManaged) {
+                funding.discard(state.ledger, record.id, now, reason);
+            }
             break;
         case 'in_service': {
             const delivery = work.closeWork(work.workById(state.work, record.id), now, reason);
-            if (!work.invoiceable(delivery).maximum) {
+            if (!planManaged && !work.invoiceable(delivery).maximum) {
                 funding.discard(state.ledger, record.id, now, reason);
             }
             break;

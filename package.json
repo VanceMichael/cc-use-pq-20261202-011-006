@@ -10,7 +10,8 @@
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "start": "node dist/src/http/server.js",
-    "demo": "node dist/src/http/demo.js"
+    "demo": "node dist/src/http/demo.js",
+    "demo:plan": "node dist/src/http/plan-demo.js"
   },
   "devDependencies": {
     "@types/node": "22.15.30",

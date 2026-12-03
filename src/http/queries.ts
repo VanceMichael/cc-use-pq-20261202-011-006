@@ -6,6 +6,7 @@ import * as funding from '../delivery/funding.js';
 import { paymentDetail } from '../delivery/payment-audit.js';
 import * as referrals from '../referrals/case.js';
 import * as views from '../referrals/views.js';
+import * as paymentFlow from '../referrals/payment-flow.js';
 import type { Journal, State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -141,6 +142,51 @@ export const queries: QueryRoute[] = [
         run: ({ state, actor, ids }) => {
             allow(actor, 'finance');
             return paymentDetail(state, ids[0]);
+        },
+    },
+    {
+        pattern: /^\/payment-claims$/,
+        run: ({ state, actor, params }) => {
+            allow(actor, 'desk', 'finance');
+            const status = input.planStatusFilter(params);
+            const referralId = input.optional(parameter(params, 'referral'), item => input.identifier(item, '转介单编号'));
+            return paymentFlow.listPaymentClaims(state, { status, referralId });
+        },
+    },
+    {
+        pattern: /^\/payment-plans$/,
+        run: ({ state, actor }) => paymentFlow.listPaymentPlans(state, actor),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor);
+            return paymentFlow.paymentOverview(state, record);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-agreement$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor);
+            return paymentFlow.paymentOverview(state, record);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-terms$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor);
+            return paymentFlow.paymentOverview(state, record);
+        },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment$/,
+        run: ({ state, actor, ids }) => {
+            const record = referrals.byCase(state.cases, ids[0]);
+            views.readable(record, actor);
+            return paymentFlow.paymentOverview(state, record);
         },
     },
     {

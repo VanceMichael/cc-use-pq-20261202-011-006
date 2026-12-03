@@ -1,6 +1,7 @@
 import { cap, instant, ServiceError, type Actor } from '../rules.js';
 import { capabilities } from '../providers/catalog.js';
 import { stageNames } from '../delivery/work.js';
+import type { ClaimKind } from '../delivery/payment-plan.js';
 import type { IncomingHttpHeaders } from 'node:http';
 
 const reserved = new Set(Object.getOwnPropertyNames(Object.prototype));
@@ -118,6 +119,7 @@ export function offerInput(data: Record<string, unknown>) {
         id: identifier(data.id, '邀约编号'),
         slotId: identifier(data.slotId, '预约时段'),
         minutesHeld: int(data.minutesHeld, '待答复分钟数', 1, 1440),
+        startupAmount: startupAmount(data, '启动款'),
         scope: list(data.scope, '报价范围', 3, 3, entry => {
             const line = object(entry);
             return {
@@ -148,4 +150,72 @@ export function queryNumber(params: URLSearchParams, name: string, fallback: num
         cap('invalid_query_number', `${name} 必须是十进制整数`);
     }
     return int(Number(raw), name, min, max);
+}
+
+/** 启动款金额：允许 0（全额后付老式约定），兼容 startup / advance 等字段名。 */
+export function startupAmount(data: Record<string, unknown>, label = '启动款'): number | undefined {
+    const raw = data.startupAmount ?? data.startup ?? data.advanceAmount ?? data.advance ?? data.kickoffAmount;
+    if (raw === undefined || raw === null) {
+        return undefined;
+    }
+    return int(raw, label, 0, 1_000_000_000);
+}
+
+const startupKinds = new Set(['startup', 'advance', 'mobilization', 'kickoff', '启动款']);
+const progressKinds = new Set(['progress', 'installment', 'milestone', 'stage', 'batch', '进度款', '分期']);
+
+export function claimKind(data: Record<string, unknown>, fallback: ClaimKind = 'progress'): ClaimKind {
+    const raw = data.kind ?? data.type ?? data.claimKind ?? data.batchKind;
+    if (raw === undefined || raw === null || raw === '') {
+        return fallback;
+    }
+    if (typeof raw !== 'string') {
+        cap('invalid_option', '请款类型应为 startup（启动款）或 progress（进度款）');
+    }
+    const normalized = raw.trim().toLowerCase();
+    if (startupKinds.has(normalized)) {
+        return 'startup';
+    }
+    if (progressKinds.has(normalized)) {
+        return 'progress';
+    }
+    return choice(raw, '请款类型', ['startup', 'progress']);
+}
+
+export function claimEvidence(data: Record<string, unknown>): string[] {
+    const raw = data.evidence ?? data.evidences;
+    if (raw === undefined) {
+        return [];
+    }
+    return list(raw, '已验收事项凭证', 0, stageNames.length, item => identifier(item, '凭证编号'));
+}
+
+export function optionalNote(data: Record<string, unknown>, label = '说明'): string {
+    return optional(data.note, item => text(item, label, 500)) ?? '';
+}
+
+export function recoveryInput(data: Record<string, unknown>) {
+    return {
+        id: identifier(data.id, '收回记录编号'),
+        amount: int(data.amount, '收回金额', 1, 1_000_000_000),
+        note: optionalNote(data, '收回说明'),
+        voucher: optional(data.voucher ?? data.receipt, item => identifier(item, '收回凭证编号')),
+    };
+}
+
+export function claimReviewInput(data: Record<string, unknown>) {
+    return {
+        decision: choice(data.decision, '审核结论', ['approved', 'declined'] as const),
+        note: optionalNote(data, '审核说明'),
+        receipt: optional(data.receipt, item => identifier(item, '付款回单')),
+    };
+}
+
+export function planStatusFilter(params: URLSearchParams): 'filed' | 'approved' | 'declined' | undefined {
+    return optional(parameterOrUndefined(params, 'status'), item => choice(item, '请款状态', ['filed', 'approved', 'declined']));
+}
+
+function parameterOrUndefined(params: URLSearchParams, key: string): unknown {
+    const value = params.get(key);
+    return value === null ? undefined : value;
 }

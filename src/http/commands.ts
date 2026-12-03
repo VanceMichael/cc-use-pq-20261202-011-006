@@ -6,6 +6,8 @@ import * as funding from '../delivery/funding.js';
 import * as work from '../delivery/work.js';
 import * as referrals from '../referrals/case.js';
 import * as transfers from '../referrals/transfers.js';
+import * as paymentFlow from '../referrals/payment-flow.js';
+import type { ClaimKind } from '../delivery/payment-plan.js';
 import type { State } from '../storage/journal.js';
 import * as input from './inputs.js';
 
@@ -49,6 +51,85 @@ function stageInput(context: Context) {
         evidence: input.identifier(context.body.evidence, '交付凭证'),
         note: input.text(context.body.note, '交付说明', 500),
     };
+}
+
+/** 提出/维护付款约定：签约机构本人或办事员。 */
+function requireProviderParty(context: Context) {
+    const record = referral(context);
+    if (context.actor.role === 'provider') {
+        owner(context.actor, 'provider', referrals.signedOffer(record).providerId);
+    } else {
+        allow(context.actor, 'desk');
+    }
+    return record;
+}
+
+/** 确认付款约定：受益企业本人或办事员代为确认。 */
+function requireEnterpriseParty(context: Context) {
+    const record = referral(context);
+    if (context.actor.role === 'enterprise') {
+        owner(context.actor, 'enterprise', record.enterpriseId);
+    } else {
+        allow(context.actor, 'desk');
+    }
+    return record;
+}
+
+function proposePlanRun(context: Context) {
+    const record = requireProviderParty(context);
+    const startupAmount = input.startupAmount(context.body) ?? 0;
+    const plan = paymentFlow.proposePlan(context.state, record, startupAmount, context.now, context.actor);
+    return paymentFlow.planView(plan, context.state.work[record.id]);
+}
+
+function confirmPlanRun(context: Context) {
+    const record = requireEnterpriseParty(context);
+    const startupAmount = input.startupAmount(context.body);
+    const plan = paymentFlow.confirmPlan(context.state, record, startupAmount, context.now, context.actor);
+    return paymentFlow.planView(plan, context.state.work[record.id]);
+}
+
+function agreementEntryRun(context: Context) {
+    // 企业直接在约定资源上提交即视为明确确认；机构/办事员提交则生成待确认约定。
+    return context.actor.role === 'enterprise' ? confirmPlanRun(context) : proposePlanRun(context);
+}
+
+function fileClaimRun(context: Context, forcedKind?: ClaimKind) {
+    const record = ownDelivery(context, 'provider');
+    const { body, state, now } = context;
+    const kind = forcedKind ?? input.claimKind(body);
+    return paymentFlow.filePlanClaim(state, record, {
+        id: input.identifier(body.id, '请款批次编号'),
+        kind,
+        amount: input.int(body.amount, '请款金额', 1, 1_000_000_000),
+        evidence: kind === 'startup' ? [] : input.claimEvidence(body),
+        note: input.optionalNote(body),
+    }, now);
+}
+
+function reviewClaimRun(context: Context) {
+    const { state, actor, now, ids, body } = context;
+    allow(actor, 'finance');
+    const record = referral(context);
+    const reviewInput = input.claimReviewInput(body);
+    return paymentFlow.reviewPlanClaim(
+        state, record, ids[1]!, reviewInput.decision, reviewInput.note, reviewInput.receipt, actor, now,
+    );
+}
+
+function recordRecoveryRun(context: Context) {
+    const { state, actor, now, body } = context;
+    allow(actor, 'finance');
+    const record = referral(context);
+    return paymentFlow.recordPlanRecovery(state, record, input.recoveryInput(body), actor, now);
+}
+
+function settlePlanRun(context: Context) {
+    const { state, actor, now, body } = context;
+    allow(actor, 'finance');
+    const record = referral(context);
+    const plan = paymentFlow.settlePlanFlow(state, record, input.optionalNote(body, '结清说明'), now);
+    return paymentFlow.planView(plan, state.work[record.id]);
 }
 
 export const mutations: MutationRoute[] = [
@@ -222,6 +303,9 @@ export const mutations: MutationRoute[] = [
         operation: 'file_invoice',
         run: context => {
             const record = ownDelivery(context, 'provider');
+            if (paymentFlow.activeConfirmedPlan(context.state, record.id)) {
+                conflict('payment_plan_active', '本单已确认分期付款约定，启动款与进度款请通过 /referrals/:id/claims 分批次申报');
+            }
             const { body, state, now } = context;
             return work.fileInvoice(work.workById(state.work, record.id), input.identifier(body.id, '请款编号'),
                 input.money(body.amount, '申请金额'),
@@ -239,6 +323,121 @@ export const mutations: MutationRoute[] = [
                 input.text(body.note, '审核说明', 500),
                 input.optional(body.receipt, item => input.identifier(item, '付款回单')), now);
         },
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan\/propose$/,
+        operation: 'propose_payment_plan',
+        run: proposePlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-agreement\/propose$/,
+        operation: 'propose_payment_agreement',
+        run: proposePlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan\/confirm$/,
+        operation: 'confirm_payment_plan',
+        run: confirmPlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-agreement\/confirm$/,
+        operation: 'confirm_payment_agreement',
+        run: confirmPlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-terms\/confirm$/,
+        operation: 'confirm_payment_terms',
+        run: confirmPlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/agreement\/confirm$/,
+        operation: 'confirm_agreement',
+        run: confirmPlanRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-agreement$/,
+        operation: 'payment_agreement_entry',
+        run: agreementEntryRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan$/,
+        operation: 'payment_plan_entry',
+        run: agreementEntryRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-terms$/,
+        operation: 'payment_terms_entry',
+        run: agreementEntryRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment$/,
+        operation: 'payment_entry',
+        run: agreementEntryRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/claims$/,
+        operation: 'file_claim',
+        run: context => fileClaimRun(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-claims$/,
+        operation: 'file_payment_claim',
+        run: context => fileClaimRun(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payments$/,
+        operation: 'file_payment_batch',
+        run: context => fileClaimRun(context),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/installments$/,
+        operation: 'file_installment_claim',
+        run: context => fileClaimRun(context, 'progress'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/startup-claims$/,
+        operation: 'file_startup_claim',
+        run: context => fileClaimRun(context, 'startup'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/progress-claims$/,
+        operation: 'file_progress_claim',
+        run: context => fileClaimRun(context, 'progress'),
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/claims\/([^/]+)\/review$/,
+        operation: 'review_claim',
+        run: reviewClaimRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-claims\/([^/]+)\/review$/,
+        operation: 'review_payment_claim',
+        run: reviewClaimRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/installments\/([^/]+)\/review$/,
+        operation: 'review_installment_claim',
+        run: reviewClaimRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/startup-claims\/([^/]+)\/review$/,
+        operation: 'review_startup_claim',
+        run: reviewClaimRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/progress-claims\/([^/]+)\/review$/,
+        operation: 'review_progress_claim',
+        run: reviewClaimRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan\/recoveries$/,
+        operation: 'record_payment_recovery',
+        run: recordRecoveryRun,
+    },
+    {
+        pattern: /^\/referrals\/([^/]+)\/payment-plan\/settle$/,
+        operation: 'settle_payment_plan',
+        run: settlePlanRun,
     },
     {
         pattern: /^\/operations\/expire$/,
